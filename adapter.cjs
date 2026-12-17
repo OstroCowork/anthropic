@@ -103,7 +103,7 @@ function buildRequest(input) {
   const anthropicTools = convertTools(input.tools);
   const body = {
     model: input.model,
-    max_tokens: 8192,
+    max_tokens: Number(input.maxTokens) > 0 ? Number(input.maxTokens) : 8192,
     stream: input.stream !== false,
     ...(converted.system ? { system: converted.system } : {}),
     messages: converted.messages,
