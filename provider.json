@@ -1,0 +1,72 @@
+{
+  "schemaVersion": "1.0",
+  "type": "providers",
+  "slug": "anthropic",
+  "name": "anthropic",
+  "displayName": "Anthropic",
+  "version": "1.0.0",
+  "category": "cloud-llm",
+  "publisherTier": "official_default",
+  "removable": true,
+  "audience": "system_only",
+  "description": "Official Anthropic Claude provider supporting Claude Sonnet 4.5, Opus 4.5, and Haiku 4.5 with prompt caching and extended thinking.",
+  "providerType": "anthropic",
+  "authType": "api_key",
+  "defaultBaseUrl": "https://api.anthropic.com/v1",
+  "efforts": [
+    "low",
+    "medium",
+    "high"
+  ],
+  "defaultModels": [
+    {
+      "id": "claude-sonnet-4-5-20250929",
+      "name": "Claude Sonnet 4.5",
+      "isDefault": true
+    },
+    {
+      "id": "claude-opus-4-5-20251101",
+      "name": "Claude Opus 4.5",
+      "isDefault": false
+    },
+    {
+      "id": "claude-haiku-4-5-20251001",
+      "name": "Claude Haiku 4.5",
+      "isDefault": false
+    },
+    {
+      "id": "claude-3-7-sonnet-latest",
+      "name": "Claude 3.7 Sonnet",
+      "isDefault": false
+    }
+  ],
+  "tierDefaults": {
+    "reasoning": {
+      "model": "claude-opus-4-5-20251101",
+      "effort": "high"
+    },
+    "coding": {
+      "model": "claude-sonnet-4-5-20250929",
+      "effort": "medium"
+    },
+    "fast": {
+      "model": "claude-haiku-4-5-20251001",
+      "effort": "low"
+    }
+  },
+  "entry": "adapter.cjs",
+  "author": "Amar Kumar Singh <amar@ostrojs.com> (https://github.com/OstroCowork)",
+  "license": "Apache-2.0",
+  "homepage": "https://github.com/OstroCowork/anthropic#readme",
+  "bugs": {
+    "url": "https://github.com/OstroCowork/anthropic/issues"
+  },
+  "repository": {
+    "type": "git",
+    "provider": "github",
+    "url": "https://github.com/OstroCowork/anthropic.git",
+    "directory": "",
+    "branch": "main",
+    "browseUrl": "https://github.com/OstroCowork/anthropic"
+  }
+}

@@ -1,0 +1,238 @@
+'use strict';
+
+/**
+ * Anthropic Provider Adapter (adapter.cjs)
+ * Owns Anthropic Messages API (/v1/messages) request formatting, headers,
+ * SSE stream parsing (text_delta, thinking_delta, input_json_delta, usage),
+ * non-streaming response parsing, and /v1/models discovery.
+ */
+
+function normalizeRoot(baseUrl) {
+  return String(baseUrl || 'https://api.anthropic.com/v1').trim().replace(/\/+$/, '');
+}
+
+function convertTools(tools) {
+  if (!Array.isArray(tools) || tools.length === 0) return [];
+  return tools
+    .map((t) => {
+      const fn = t && t.function ? t.function : t;
+      if (!fn || !fn.name) return null;
+      return {
+        name: String(fn.name),
+        description: String(fn.description || ''),
+        input_schema: fn.parameters || { type: 'object', properties: {} },
+      };
+    })
+    .filter(Boolean);
+}
+
+function convertMessages(messages) {
+  const systemParts = [];
+  const out = [];
+  for (const m of messages || []) {
+    if (!m || typeof m !== 'object') continue;
+    const role = String(m.role || 'user');
+    if (role === 'system') {
+      if (typeof m.content === 'string' && m.content.trim()) {
+        systemParts.push(m.content);
+      }
+      continue;
+    }
+    if (role === 'tool') {
+      out.push({
+        role: 'user',
+        content: [
+          {
+            type: 'tool_result',
+            tool_use_id: String(m.tool_call_id || 'tool_call'),
+            content: typeof m.content === 'string' ? m.content : JSON.stringify(m.content || ''),
+          },
+        ],
+      });
+      continue;
+    }
+    if (role === 'assistant' && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+      const blocks = [];
+      if (typeof m.content === 'string' && m.content.trim()) {
+        blocks.push({ type: 'text', text: m.content });
+      }
+      for (const tc of m.tool_calls) {
+        let parsedInput = {};
+        try {
+          parsedInput = JSON.parse((tc.function && tc.function.arguments) || '{}');
+        } catch {
+          parsedInput = {};
+        }
+        blocks.push({
+          type: 'tool_use',
+          id: String(tc.id || 'toolu_0'),
+          name: String((tc.function && tc.function.name) || ''),
+          input: parsedInput,
+        });
+      }
+      out.push({ role: 'assistant', content: blocks });
+      continue;
+    }
+    out.push({
+      role: role === 'assistant' ? 'assistant' : 'user',
+      content: m.content == null ? '' : m.content,
+    });
+  }
+  return { system: systemParts.join('\n\n'), messages: out };
+}
+
+function buildRequest(input) {
+  const root = normalizeRoot(input.baseUrl);
+  const url = root.endsWith('/messages')
+    ? root
+    : root.endsWith('/v1')
+      ? `${root}/messages`
+      : `${root}/v1/messages`;
+
+  const headers = {
+    'Content-Type': 'application/json',
+    'anthropic-version': '2023-06-01',
+  };
+  const key = String(input.apiKey || '').trim();
+  if (key) {
+    headers['x-api-key'] = key;
+    headers['Authorization'] = `Bearer ${key}`;
+  }
+
+  const converted = convertMessages(input.messages);
+  const anthropicTools = convertTools(input.tools);
+  const body = {
+    model: input.model,
+    max_tokens: 8192,
+    stream: input.stream !== false,
+    ...(converted.system ? { system: converted.system } : {}),
+    messages: converted.messages,
+    ...(anthropicTools.length > 0 ? { tools: anthropicTools } : {}),
+  };
+
+  return { url, method: 'POST', headers, body };
+}
+
+function parseStreamLine(line, state) {
+  const trimmed = String(line || '').trim();
+  if (!trimmed.startsWith('data:')) return null;
+  const payload = trimmed.slice(5).trim();
+  if (!payload || payload === '[DONE]') return { done: true };
+
+  let evt;
+  try {
+    evt = JSON.parse(payload);
+  } catch {
+    return null;
+  }
+
+  if (evt.type === 'message_start' && evt.message && evt.message.usage) {
+    const u = evt.message.usage;
+    state.inputTokens = u.input_tokens || 0;
+    return {
+      usage: {
+        prompt_tokens: u.input_tokens || 0,
+        cache_read_input_tokens: u.cache_read_input_tokens || 0,
+        cache_creation_input_tokens: u.cache_creation_input_tokens || 0,
+      },
+    };
+  }
+
+  if (evt.type === 'content_block_start' && evt.content_block && evt.content_block.type === 'tool_use') {
+    const idx = typeof evt.index === 'number' ? evt.index : 0;
+    return {
+      toolCalls: [
+        {
+          index: idx,
+          id: String(evt.content_block.id || `toolu_${idx}`),
+          name: String(evt.content_block.name || ''),
+          argumentsDelta: '',
+        },
+      ],
+    };
+  }
+
+  if (evt.type === 'content_block_delta' && evt.delta) {
+    if (evt.delta.type === 'text_delta' && evt.delta.text) {
+      return { delta: String(evt.delta.text) };
+    }
+    if (evt.delta.type === 'thinking_delta' && evt.delta.thinking) {
+      return { reasoningDelta: String(evt.delta.thinking) };
+    }
+    if (evt.delta.type === 'input_json_delta' && typeof evt.delta.partial_json === 'string') {
+      const idx = typeof evt.index === 'number' ? evt.index : 0;
+      return {
+        toolCalls: [{ index: idx, argumentsDelta: evt.delta.partial_json }],
+      };
+    }
+  }
+
+  if (evt.type === 'message_delta' && evt.usage) {
+    return {
+      usage: {
+        prompt_tokens: state.inputTokens || 0,
+        completion_tokens: evt.usage.output_tokens || 0,
+      },
+    };
+  }
+
+  if (evt.type === 'message_stop') return { done: true };
+  return null;
+}
+
+function parseResponse(rawJson) {
+  const blocks = Array.isArray(rawJson && rawJson.content) ? rawJson.content : [];
+  let content = '';
+  let reasoning = '';
+  const toolCalls = [];
+  for (const b of blocks) {
+    if (!b || typeof b !== 'object') continue;
+    if (b.type === 'text' && typeof b.text === 'string') content += b.text;
+    if (b.type === 'thinking' && typeof b.thinking === 'string') reasoning += b.thinking;
+    if (b.type === 'tool_use') {
+      toolCalls.push({
+        id: String(b.id || `toolu_${toolCalls.length}`),
+        name: String(b.name || ''),
+        arguments: JSON.stringify(b.input || {}),
+      });
+    }
+  }
+  const u = rawJson && rawJson.usage ? rawJson.usage : undefined;
+  return {
+    content,
+    reasoning,
+    toolCalls,
+    usage: u
+      ? {
+          prompt_tokens: u.input_tokens || 0,
+          completion_tokens: u.output_tokens || 0,
+          cache_read_input_tokens: u.cache_read_input_tokens || 0,
+          cache_creation_input_tokens: u.cache_creation_input_tokens || 0,
+        }
+      : undefined,
+  };
+}
+
+function buildModelsRequest(baseUrl, apiKey) {
+  const root = normalizeRoot(baseUrl);
+  const url = root.endsWith('/v1') ? `${root}/models` : `${root}/v1/models`;
+  const headers = { 'anthropic-version': '2023-06-01' };
+  if (apiKey && String(apiKey).trim()) headers['x-api-key'] = String(apiKey).trim();
+  return { url, headers };
+}
+
+function parseModelsResponse(rawJson) {
+  const list = Array.isArray(rawJson && rawJson.data) ? rawJson.data : [];
+  return list
+    .filter((m) => m && typeof m.id === 'string')
+    .map((m) => ({ id: m.id, name: m.display_name || m.id }));
+}
+
+module.exports = {
+  id: 'anthropic',
+  buildRequest,
+  parseStreamLine,
+  parseResponse,
+  buildModelsRequest,
+  parseModelsResponse,
+};
