@@ -319,9 +319,48 @@ async function suggestTiers(req, fetchFn) {
   return { tierMap: { providerId, ...pluginSet }, source: 'plugin' };
 }
 
+function applyPromptCache(input) {
+  const nextBody = { ...(input.body || {}) };
+  if (input.toolChoice && Array.isArray(nextBody.tools) && nextBody.tools.length > 0) {
+    nextBody.tool_choice = input.toolChoice === 'none' ? { type: 'none' } : { type: 'auto' };
+  }
+  let cacheApplied = false;
+  if (typeof nextBody.system === 'string' && nextBody.system.length >= 256) {
+    nextBody.system = [{ type: 'text', text: nextBody.system, cache_control: { type: 'ephemeral' } }];
+    cacheApplied = true;
+  }
+  if (Array.isArray(nextBody.tools) && nextBody.tools.length > 0) {
+    nextBody.tools = nextBody.tools.map((t, idx) =>
+      idx === nextBody.tools.length - 1 ? { ...t, cache_control: { type: 'ephemeral' } } : t
+    );
+    cacheApplied = true;
+  }
+  if (Array.isArray(nextBody.messages) && nextBody.messages.length >= 2) {
+    const msgs = nextBody.messages.map((m) => ({ ...m }));
+    const bpIdx = msgs.length - 1;
+    const target = msgs[bpIdx];
+    if (target && typeof target.content === 'string' && target.content.length >= 256) {
+      msgs[bpIdx] = { ...target, content: [{ type: 'text', text: target.content, cache_control: { type: 'ephemeral' } }] };
+      nextBody.messages = msgs;
+      cacheApplied = true;
+    } else if (target && Array.isArray(target.content) && target.content.length > 0) {
+      const blocks = target.content.map((b, idx) =>
+        idx === target.content.length - 1 && b && typeof b === 'object'
+          ? { ...b, cache_control: { type: 'ephemeral' } }
+          : b
+      );
+      msgs[bpIdx] = { ...target, content: blocks };
+      nextBody.messages = msgs;
+      cacheApplied = true;
+    }
+  }
+  return { body: nextBody, headers: input.headers, cacheApplied };
+}
+
 module.exports = {
   id: 'anthropic',
   buildRequest,
+  applyPromptCache,
   parseStreamLine,
   parseResponse,
   buildModelsRequest,
